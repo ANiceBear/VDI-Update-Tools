@@ -735,6 +735,112 @@ function Stop-ExistingCitrixInstaller {
     Write-Host '      Existing installer processes terminated.' -ForegroundColor Green
 }
 
+function Get-WorkspaceRebootIndicators {
+    # Read-only checks. A Windows-wide pending reboot is not proof of a Citrix failure.
+    foreach ($key in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    )) {
+        if (Test-Path -LiteralPath $key -ErrorAction SilentlyContinue) {
+            Split-Path -Leaf $key
+        }
+    }
+    $sessionManager=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue
+    foreach ($property in @('PendingFileRenameOperations','PendingFileRenameOperations2')) {
+        if ($sessionManager -and @($sessionManager.$property | Where-Object { $_ }).Count -gt 0) {
+            $property
+            if (@($sessionManager.$property | Where-Object { $_ -match '(?i)Citrix|CWAInstaller|TrolleyExpress' }).Count -gt 0) {
+                'Citrix pending file operations'
+            }
+        }
+    }
+    $updates=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Updates' -ErrorAction SilentlyContinue
+    if ($updates -and $updates.UpdateExeVolatile) { 'UpdateExeVolatile' }
+    # Scheduled Citrix continuation is especially relevant after /CleanInstall.
+    foreach ($key in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    )) {
+        $values=Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if ($values) {
+            foreach ($property in $values.PSObject.Properties) {
+                if ($property.Name -notlike 'PS*' -and
+                    ($property.Name -match '(?i)Citrix|CWAInstaller|TrolleyExpress' -or
+                     ([string]$property.Value) -match '(?i)CitrixWorkspaceApp|CWAInstaller|TrolleyExpress')) {
+                    'Citrix installer RunOnce continuation'
+                    break
+                }
+            }
+        }
+    }
+}
+
+function Wait-WorkspaceInstallerIdle {
+    param([int]$Seconds=60)
+    # Wait for Citrix setup workers as well as the original launcher. Do not
+    # kill unrelated msiexec processes or user applications.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $running=@(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessName -match '^(?:CitrixWorkspaceApp(?:_x64)?(?:_[\w.-]+)?|CWAInstaller(?:-[\w.-]+)?|TrolleyExpress)$'
+        })
+        if (-not $running.Count) {
+            # Give child-process creation and MSI registration time to settle.
+            Start-Sleep -Seconds 5
+            $running=@(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ProcessName -match '^(?:CitrixWorkspaceApp(?:_x64)?(?:_[\w.-]+)?|CWAInstaller(?:-[\w.-]+)?|TrolleyExpress)$'
+            })
+            if (-not $running.Count) { return $true }
+        }
+        Start-Sleep -Seconds 2
+    } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
+    Write-Host "      [DIAG] Citrix setup workers still active: $($running.ProcessName -join ', ')." -ForegroundColor Yellow
+    return $false
+}
+
+function Get-WorkspaceSetupLogs {
+    param([datetime]$Since)
+    $roots=@()
+    foreach ($base in @($env:ProgramFiles,${env:ProgramFiles(x86)})) {
+        if ($base) {
+            $roots+=(Join-Path $base 'Citrix\Logs')
+            $roots+=(Join-Path $base 'Citrix\ICA Client')
+        }
+    }
+    if ($env:LOCALAPPDATA) { $roots+=(Join-Path $env:LOCALAPPDATA 'Citrix\Logs') }
+    $roots | Sort-Object -Unique | ForEach-Object {
+        if (Test-Path -LiteralPath $_ -PathType Container) {
+            Get-ChildItem -LiteralPath $_ -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+                $_.LastWriteTime -ge $Since -and $_.Extension -in @('.log','.txt') -and
+                ($_.FullName -match '(?i)CTXWorkspaceInstallLogs|CWAInstaller|TrolleyExpress' -or $_.Name -match '(?i)install|setup|msi')
+            }
+        }
+    } | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 12
+}
+
+function Show-WorkspaceSetupErrors {
+    param([datetime]$Since)
+    try {
+        $logs=@(Get-WorkspaceSetupLogs -Since $Since)
+        if (-not $logs.Count) {
+            Write-Host '      [DIAG] No newly written Citrix installer logs located. Check Program Files (x86)\Citrix\Logs, Program Files\Citrix\Logs and the installing account local Citrix\Logs.' -ForegroundColor Yellow
+            return
+        }
+        foreach ($log in $logs) {
+            Write-Host "      [DIAG] Citrix setup log: $($log.FullName)" -ForegroundColor Yellow
+            $lines=@(Get-Content -LiteralPath $log.FullName -Tail 350 -ErrorAction SilentlyContinue | Select-String -Pattern '0x80004005|2147467259|Return value 3|(?:error|fail(?:ed|ure)?)\s*[:=]|(?:reboot|restart).{0,45}(?:required|pending)|(?:required|pending).{0,45}(?:reboot|restart)|MainEngineThread is returning' | Select-Object -Last 6)
+            foreach ($line in $lines) {
+                $message=$line.Line.Trim()
+                if ($message.Length -gt 700) { $message=$message.Substring(0,700)+'...' }
+                Write-Host "      [DIAG] $message" -ForegroundColor Yellow
+            }
+        }
+    } catch {
+        Write-Host "      [DIAG] Citrix setup log inspection incomplete: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
 function Invoke-CitrixInstaller {
     param([Parameter(Mandatory)][string]$Arguments, [Parameter(Mandatory)][string]$Action,
           [string]$FilePath=$Path, [int[]]$SuccessCodes=@(0,3010))
@@ -752,7 +858,9 @@ function Invoke-CitrixInstaller {
     $process.Refresh()
     $exitCode = $process.ExitCode
     if ($null -eq $exitCode -or $exitCode -notin $SuccessCodes) {
-        throw "$Action failed (exit code: $exitCode)."
+        if ($null -eq $exitCode) { throw "$Action failed (exit code unavailable)." }
+        $hex=[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$exitCode),0).ToString('X8')
+        throw "$Action failed (exit code: $exitCode / 0x$hex)."
     }
     Write-Host "      $Action complete. Exit code: $exitCode" -ForegroundColor Green
     return $exitCode
@@ -1052,6 +1160,11 @@ $uninstallCode=$null
 $installCode=$null
 $zoomCode=$null
 $zoomDownloadError=$null
+$workspaceInstallFailed=$false
+$workspaceInstallAttempted=$false
+$workspaceRestartRequired=$false
+$workspaceRebootBefore=@()
+$zoomLog=$null
 
 if ($before) {
     # Missing or outdated products are updated automatically.
@@ -1318,6 +1431,12 @@ if (($workspaceWantsInstall -and $canInstall -and ($workspacePresent -or $worksp
 }
 
 Write-Host '[5/8] Checking Citrix Workspace uninstall requirement...' -ForegroundColor Cyan
+if ($workspaceWantsInstall -and $canInstall) {
+    $workspaceRebootBefore=@(Get-WorkspaceRebootIndicators)
+    if ($workspaceRebootBefore.Count) {
+        Write-Host "      [DIAG] Reboot already pending before removal: $($workspaceRebootBefore -join '; ')." -ForegroundColor Yellow
+    }
+}
 if (-not $workspaceWantsInstall -or -not $canInstall) {
     Write-Host '      Uninstall skipped: no Workspace upgrade approved/required, downgrade prevented, or preflight failed.' -ForegroundColor Green
 } elseif (-not $workspacePresent) {
@@ -1349,15 +1468,58 @@ if ($workspaceWantsInstall -and $canInstall) {
         $workspaceReady=Initialize-WorkspaceWithFallback -SelectedVersion ([ref]$workspaceInstallVersion) -SelectedHash ([ref]$workspaceVerifiedSha) -Retry
     }
     if ($workspaceReady) {
+        $installStarted=Get-Date
         try {
+            if (-not (Wait-WorkspaceInstallerIdle -Seconds 60)) {
+                throw 'Citrix installer workers did not exit after 60 seconds. Refusing to launch overlapping installers; restart and rerun.'
+            }
+            $pendingAfterRemoval=@(Get-WorkspaceRebootIndicators)
+            $newRebootIndicators=@($pendingAfterRemoval | Where-Object { $_ -notin $workspaceRebootBefore })
+            if ($uninstallCode -eq 3010 -or $newRebootIndicators.Count -or $pendingAfterRemoval -contains 'Citrix installer RunOnce continuation' -or $pendingAfterRemoval -contains 'Citrix pending file operations') {
+                $workspaceRestartRequired=$true
+            }
+            if ($pendingAfterRemoval.Count -or $uninstallCode -eq 3010) {
+                Write-Host "      [DIAG] Reboot indicators after removal: $($pendingAfterRemoval -join '; '); uninstall exit=$uninstallCode." -ForegroundColor Yellow
+                Write-Host '      /CleanInstall will still be attempted once. App Protection may defer installation until a reboot.' -ForegroundColor Yellow
+            }
+            if (-not (Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspaceVerifiedSha -Version $workspaceInstallVersion)) {
+                throw 'Prepared installer failed final verification.'
+            }
+            $installStarted=Get-Date
+            $workspaceInstallAttempted=$true
             $installCode=Invoke-CitrixInstaller -FilePath $NativeX64Path -Arguments '/silent /CleanInstall /InstallMSTeamsPlugin=Y' -Action 'Install'
             Write-Host "      Workspace installation requested Teams VDI plugin. Selected install release: $workspaceInstallVersion." -ForegroundColor Green
-            try { Remove-StaleInstallers -WorkspaceVersion $workspaceInstallVersion -ZoomVersion $null }
-            catch { Write-Issue -Step '6/8 Cache cleanup' -Message 'Workspace installed; older installer cleanup failed.' -Failure $_ }
+            if ($installCode -eq 3010) { $workspaceRestartRequired=$true }
+            $workersIdle=Wait-WorkspaceInstallerIdle -Seconds 60
+            if (-not $workersIdle) {
+                $workspaceInstallFailed=$true
+                Write-Issue -Step '6/8 Workspace install' -Severity 'ERROR' -Message 'Citrix setup workers still running; Zoom installation will be deferred until Workspace is verified.'
+            }
+            $nowReboot=@(Get-WorkspaceRebootIndicators)
+            if (@($nowReboot | Where-Object { $_ -notin $workspaceRebootBefore }).Count -gt 0 -or $nowReboot -contains 'Citrix installer RunOnce continuation' -or $nowReboot -contains 'Citrix pending file operations') {
+                $workspaceRestartRequired=$true
+            }
+            if ($workspaceRestartRequired) {
+                Write-Issue -Step '6/8 Workspace restart' -Message 'A reboot may be needed for Workspace registration or App Protection to finish. No automatic reboot will be initiated.'
+            } elseif ($workersIdle -and (Get-CitrixInventory).WorkspaceVersion) {
+                try { Remove-StaleInstallers -WorkspaceVersion $workspaceInstallVersion -ZoomVersion $null }
+                catch { Write-Issue -Step '6/8 Cache cleanup' -Message 'Workspace installed; older installer cleanup failed.' -Failure $_ }
+            }
         } catch {
-            Write-Issue -Step '6/8 Workspace install' -Severity 'ERROR' -Message 'Clean installation failed; continuing to verification.' -Failure $_
+            $workspaceInstallFailed=$true
+            Write-Issue -Step '6/8 Workspace install' -Severity 'ERROR' -Message 'Clean installation did not complete; recovery media retained for re-verification.' -Failure $_
+            $nowReboot=@(Get-WorkspaceRebootIndicators)
+            if ($nowReboot.Count) {
+                Write-Host "      [DIAG] Pending reboot indicators: $($nowReboot -join '; ')." -ForegroundColor Yellow
+            }
+            if ($uninstallCode -eq 3010 -or $nowReboot.Count -or $_.Exception.Message -match '0x80004005') {
+                Write-Host '      [RECOVERY] Reboot when authorized, then check whether Workspace registered. If still missing, rerun from an elevated session. Citrix App Protection can require a reboot even after an uninstall exit of 0.' -ForegroundColor Yellow
+            }
+            if ($workspaceInstallAttempted) { Show-WorkspaceSetupErrors -Since $installStarted }
+            Write-Host "      [RECOVERY] Retained installer: $NativeX64Path (selected release $workspaceInstallVersion)." -ForegroundColor Yellow
         }
     } else {
+        $workspaceInstallFailed=$true
         Write-Issue -Step '6/8 Workspace install' -Severity 'ERROR' -Message 'No verified current native x64 installer after retry; cannot execute /CleanInstall. Workspace may now be absent. Supply a trusted installer and rerun.'
     }
 } else {
@@ -1369,34 +1531,39 @@ if (-not $zoomWantsInstall) {
     Write-Host '      Zoom installation skipped: plugin already current and reinstall consent declined/not required.' -ForegroundColor Green
 } elseif (-not $zoomReady) {
     Write-Issue -Step '7/8 Zoom install' -Message "Zoom installer unavailable; skipped. $zoomDownloadError"
+} elseif ($workspaceInstallFailed -or $workspaceRestartRequired) {
+    Write-Issue -Step '7/8 Zoom install' -Message 'Zoom installation deferred until Workspace installation is complete and any required restart has occurred. No MSI launched.'
 } else {
     try {
         $inventoryNow=Get-CitrixInventory
-        if (-not $inventoryNow.WorkspaceVersion) { throw 'Citrix Workspace is not registered; Zoom MSI needs Workspace installed first.' }
-        $zoomLog='C:\VDIUpdateTools\ZoomVDIPluginInstall.log'
-        $zoomArgs='/i "{0}" /qn /norestart CUSTOMINSTALL=2 INSTALLFORCITRIX=1 /L*v "{1}"' -f $ZoomPath,$zoomLog
-        # A consented reinstall of an already-current Zoom plugin is a repair.
-        if ($before.ZoomStatus -in @('CURRENT','NEWER THAN PUBLISHED')) {
-            $zoomArgs += ' REINSTALL=ALL REINSTALLMODE=vomus'
-        }
-        $p=Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $zoomArgs -PassThru -ErrorAction Stop
-        Wait-Process -InputObject $p -Timeout 1800 -ErrorAction Stop
-        $p.Refresh()
-        $zoomCode=$p.ExitCode
-        if ($zoomCode -eq 1638) {
-            $existing=Get-CitrixInventory
-            if ((Get-ZoomStatus -Installed $existing.ZoomVDIVersion -Published $latestZoom) -notin @('CURRENT','NEWER THAN PUBLISHED')) {
-                throw 'Zoom MSI returned 1638; installed version does not meet published version.'
-            }
-            Write-Host '      Zoom MSI reports a current or newer version already installed.' -ForegroundColor Green
-        } elseif ($null -eq $zoomCode -or $zoomCode -notin @(0,3010)) {
-            throw "Zoom MSI failed: exit code $zoomCode"
+        if (-not $inventoryNow.WorkspaceVersion) {
+            Write-Issue -Step '7/8 Zoom install' -Message 'Zoom installation deferred: Citrix Workspace is not registered. No MSI launched.'
         } else {
-            Write-Host "      Zoom VDI MSI installation complete. Exit code: $zoomCode" -ForegroundColor Green
+            $zoomLog=Join-Path (Split-Path -Parent $ZoomPath) ('ZoomVDIPluginInstall-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+            $zoomArgs='/i "{0}" /qn /norestart CUSTOMINSTALL=2 INSTALLFORCITRIX=1 /L*v "{1}"' -f $ZoomPath,$zoomLog
+            # A consented reinstall of an already-current Zoom plugin is a repair.
+            if ($before.ZoomStatus -in @('CURRENT','NEWER THAN PUBLISHED')) {
+                $zoomArgs += ' REINSTALL=ALL REINSTALLMODE=vomus'
+            }
+            $p=Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $zoomArgs -PassThru -ErrorAction Stop
+            Wait-Process -InputObject $p -Timeout 1800 -ErrorAction Stop
+            $p.Refresh()
+            $zoomCode=$p.ExitCode
+            if ($zoomCode -eq 1638) {
+                $existing=Get-CitrixInventory
+                if ((Get-ZoomStatus -Installed $existing.ZoomVDIVersion -Published $latestZoom) -notin @('CURRENT','NEWER THAN PUBLISHED')) {
+                    throw 'Zoom MSI returned 1638; installed version does not meet published version.'
+                }
+                Write-Host '      Zoom MSI reports a current or newer version already installed.' -ForegroundColor Green
+            } elseif ($null -eq $zoomCode -or $zoomCode -notin @(0,3010)) {
+                throw "Zoom MSI failed: exit code $zoomCode"
+            } else {
+                Write-Host "      Zoom VDI MSI installation complete. Exit code: $zoomCode" -ForegroundColor Green
+            }
         }
     } catch {
-        Write-Issue -Step '7/8 Zoom install' -Severity 'ERROR' -Message "Zoom MSI failed (exit $zoomCode)." -Failure $_
-        Show-ZoomMsiErrors -Log 'C:\VDIUpdateTools\ZoomVDIPluginInstall.log'
+        Write-Issue -Step '7/8 Zoom install' -Severity 'ERROR' -Message "Zoom installation or prerequisite check failed (exit $zoomCode)." -Failure $_
+        if ($zoomLog) { Show-ZoomMsiErrors -Log $zoomLog }
     }
 }
 
@@ -1415,7 +1582,14 @@ try {
 
 if ($after) {
     if (-not $after.WorkspaceVersion) {
-        Write-Issue -Step '8/8 Workspace' -Severity 'ERROR' -Message 'Workspace not registered after deployment.'
+        if ($workspaceInstallAttempted -and -not $workspaceInstallFailed) {
+            Show-WorkspaceSetupErrors -Since $installStarted
+        }
+        if ($workspaceRestartRequired -and -not $workspaceInstallFailed -and $workspaceInstallAttempted) {
+            Write-Issue -Step '8/8 Workspace' -Message 'Workspace is not registered yet. Installation may be deferred to reboot; verification is incomplete.'
+        } else {
+            Write-Issue -Step '8/8 Workspace' -Severity 'ERROR' -Message 'Workspace not registered after deployment.'
+        }
     } elseif ($after.WorkspaceStatus -eq 'OUTDATED') {
         Write-Issue -Step '8/8 Workspace' -Message "Installed $($after.WorkspaceVersion) is below the advertised latest release $latestWorkspace; retry the upgrade when verified native x64 media is downloadable."
     }
@@ -1429,7 +1603,7 @@ if ($after) {
     } elseif ($after.ZoomStatus -eq 'OUTDATED') {
         Write-Issue -Step '8/8 Zoom VDI' -Message "Installed $($after.ZoomVDIVersion) is below published $latestZoom."
     }
-    if ($after.ZoomVDIVersion -and -not $after.ZoomCitrixRegistered) {
+    if ($after.WorkspaceVersion -and $after.ZoomVDIVersion -and -not $after.ZoomCitrixRegistered) {
         Write-Issue -Step '8/8 Zoom Citrix registration' -Message 'Zoom installed, but Citrix virtual-channel integration was not detected. Optimization may be broken.'
         try { Show-ZoomIntegrationDiagnostics }
         catch { Write-Issue -Step '8/8 Zoom diagnostics' -Message 'Registry/file diagnostics failed.' -Failure $_ }
@@ -1438,11 +1612,15 @@ if ($after) {
 
 if (3010 -in @($uninstallCode,$installCode,$zoomCode)) {
     Write-Host '      REBOOT REQUIRED (installer exit code 3010).' -ForegroundColor Yellow
+} elseif ($workspaceRestartRequired) {
+    Write-Host '      REBOOT MAY BE REQUIRED (new pending-reboot indicators after Workspace removal/install).' -ForegroundColor Yellow
 }
 $errors=@($script:Issues | Where-Object Severity -eq 'ERROR')
 $warnings=@($script:Issues | Where-Object Severity -eq 'WARNING')
 if ($errors.Count) {
     Write-Host "Deployment PARTIAL/FAILED: $($errors.Count) error(s), $($warnings.Count) warning(s)." -ForegroundColor Red
+} elseif ($workspaceRestartRequired) {
+    Write-Host "Deployment PENDING REBOOT/VERIFICATION: $($warnings.Count) warning(s). Restart when authorized and verify Workspace before reinstalling Zoom." -ForegroundColor Yellow
 } elseif ($warnings.Count) {
     Write-Host "Deployment complete WITH WARNINGS: $($warnings.Count). Review warnings above." -ForegroundColor Yellow
 } else {

@@ -11,6 +11,8 @@ $ZoomPath = 'C:\VDIUpdateTools\ZoomVDIUniversalPluginx64.msi'
 
 # Official publication pages. Versions are discovered afresh on EVERY execution.
 $WorkspaceReleasesUrl = 'https://www.citrix.com/downloads/workspace-app/windows/workspace-app-for-windows-latest.html'
+# Citrix also publishes the current release through an alternate official page.
+$WorkspaceAlternateReleasesUrl = 'https://www.citrix.com/downloads/workspace-app/windows/workspace-app-for-windows-latest.ext.ext.html'
 $TeamsReleasesUrl = 'https://learn.microsoft.com/en-us/microsoftteams/vdi-2'
 $ZoomReleasesUrl = 'https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0063810'
 $WorkspaceLifecycleUrl = 'https://www.citrix.com/fragments/table-fragments/workspace-app-win'
@@ -54,49 +56,73 @@ function Convert-HtmlToText {
 }
 
 function Get-WorkspacePublishedVersion {
-    $releasePageError = $null
-    try {
-        $html = Get-OfficialHtml -Uri $WorkspaceReleasesUrl
-        $script:WorkspaceReleaseHtml = $html
-        $plain = Convert-HtmlToText -Html $html
-
-        # Accept an optional trademark and HTML-normalized whitespace.
-        # The immediate "x64" heading is the online installer, NOT the offline installer.
-        $pattern = '(?is)Citrix\s+Workspace[\s™®]*app\s+for\s+Windows\s+\d{4}(?:\.\d+)?\s+x64\b(?!\s*-\s*Offline)(?:(?!Citrix\s+Workspace[\s™®]*app).){0,1200}?\bVersion\s*:\s*(?<Version>\d+\.\d+\.\d+\.\d+)'
-        $match = [regex]::Match($plain,$pattern)
-        if ($match.Success) {
-            return (Convert-PublishedVersion -Text $match.Groups['Version'].Value)
+    $releasePageErrors = @()
+    $script:WorkspaceReleaseHtml = $null
+    foreach ($uri in @($WorkspaceReleasesUrl,$WorkspaceAlternateReleasesUrl)) {
+        try {
+            $html = Get-OfficialHtml -Uri $uri
+            $plain = Convert-HtmlToText -Html $html
+            # The immediate x64 heading is the online installer, NOT the offline installer.
+            $pattern = '(?is)Citrix\s+Workspace[\s™®]*app\s+for\s+Windows\s+\d{4}(?:\.\d+)?\s+x64\b(?!\s*-\s*Offline)(?:(?!Citrix\s+Workspace[\s™®]*app).){0,1200}?\bVersion\s*:\s*(?<Version>\d+\.\d+\.\d+\.\d+)'
+            $match = [regex]::Match($plain,$pattern)
+            if ($match.Success) {
+                $version = Convert-PublishedVersion -Text $match.Groups['Version'].Value
+                $script:WorkspaceReleaseHtml = $html
+                if ($uri -eq $WorkspaceAlternateReleasesUrl) {
+                    Write-Host '      [DIAG] Official alternate Citrix download page used.' -ForegroundColor Yellow
+                }
+                return $version
+            }
+            $releasePageErrors += "No parseable online x64 version at $uri"
+        } catch {
+            $releasePageErrors += $_.Exception.Message
         }
-        $releasePageError = 'Citrix download page returned content without a parseable online x64 version.'
-    } catch {
-        $releasePageError = $_.Exception.Message
     }
 
-    # Separate official Citrix current-release lifecycle fragment, not a
-    # static fallback version. Never treat the 2607 LTSR as the latest CR.
-    $releases = @(Get-WorkspaceLifecycleRecords)
-    if ($releases.Count -gt 0) {
-        $latest = $releases | Sort-Object -Property Version -Descending | Select-Object -First 1
-        Write-Host "      [DIAG] Citrix download page lookup unavailable ($releasePageError); official lifecycle table used." -ForegroundColor Yellow
-        return $latest.Version
+    # Separate official Citrix current-release lifecycle fragment, not a static
+    # fallback version. Never treat an LTSR release as the latest CR.
+    try {
+        $releases = @(Get-WorkspaceLifecycleRecords)
+        if ($releases.Count -gt 0) {
+            $latest = $releases | Sort-Object -Property Version -Descending | Select-Object -First 1
+            Write-Host "      [DIAG] Citrix download page lookup unavailable ($($releasePageErrors -join '; ')); official lifecycle table used." -ForegroundColor Yellow
+            return $latest.Version
+        }
+        throw 'Lifecycle table returned no current-release records.'
+    } catch {
+        throw "Citrix download page lookup failed ($($releasePageErrors -join '; ')); lifecycle lookup failed: $($_.Exception.Message)"
     }
-    throw "Neither Citrix's downloads page nor its Windows lifecycle table exposed the latest current-release build."
 }
 
 function Get-WorkspacePublishedSha256 {
     # Checksum applies ONLY to the online x64 installer. The evergreen x86
     # installer and offline x64 installer have different SHA-256 values.
-    if (-not $script:WorkspaceReleaseHtml) {
-        $script:WorkspaceReleaseHtml = Get-OfficialHtml -Uri $WorkspaceReleasesUrl
-    }
-    $plain = Convert-HtmlToText -Html $script:WorkspaceReleaseHtml
     $pattern = '(?is)Citrix\s+Workspace[\s™®]*app\s+for\s+Windows\s+\d{4}(?:\.\d+)?\s+x64\b(?!\s*-\s*Offline)(?:(?!Citrix\s+Workspace[\s™®]*app).){0,1300}?\bVersion\s*:\s*(?<Version>\d+\.\d+\.\d+\.\d+)(?:(?!Citrix\s+Workspace[\s™®]*app).){0,500}?\bSHA-256\s*-\s*(?<Hash>[a-fA-F0-9]{64})'
-    $match = [regex]::Match($plain,$pattern)
-    if (-not $match.Success) { throw 'Official online native x64 SHA-256 could not be extracted from Citrix releases page.' }
-    if ([version]$match.Groups['Version'].Value -ne $latestWorkspace) {
-        throw 'Extracted Citrix checksum does not correspond to the latest verified Workspace version.'
+    # Try the page already used for version discovery, then both official URLs.
+    $errors = @()
+    if ($script:WorkspaceReleaseHtml) {
+        $plain = Convert-HtmlToText -Html $script:WorkspaceReleaseHtml
+        $match = [regex]::Match($plain,$pattern)
+        if ($match.Success -and [version]$match.Groups['Version'].Value -eq $latestWorkspace) {
+            return $match.Groups['Hash'].Value.ToUpperInvariant()
+        }
+        $errors += 'Cached download page has no matching online x64 checksum.'
     }
-    return $match.Groups['Hash'].Value.ToUpperInvariant()
+    foreach ($uri in @($WorkspaceReleasesUrl,$WorkspaceAlternateReleasesUrl)) {
+        try {
+            $html = Get-OfficialHtml -Uri $uri
+            $plain = Convert-HtmlToText -Html $html
+            $match = [regex]::Match($plain,$pattern)
+            if ($match.Success -and [version]$match.Groups['Version'].Value -eq $latestWorkspace) {
+                $script:WorkspaceReleaseHtml = $html
+                return $match.Groups['Hash'].Value.ToUpperInvariant()
+            }
+            $errors += "No matching online x64 checksum at $uri"
+        } catch {
+            $errors += $_.Exception.Message
+        }
+    }
+    throw "Official online native x64 SHA-256 for $latestWorkspace could not be verified: $($errors -join '; ')"
 }
 
 function Get-TeamsPublishedVersion {
@@ -180,7 +206,8 @@ function Get-WorkspaceLifecycleRecords {
                 if ($cells.Count -lt 4 -or $cells[0] -notmatch 'Citrix\s+Workspace\s+app\s+for\s+Windows') { continue }
                 if ($cells[2] -notmatch '^\d{2}\.\d{1,2}\.\d+\.\d+$') { continue }
                 $dateValue = [datetime]::MinValue
-                $patterns=@('d-MMM-yy','dd-MMM-yy','d-MMM-yyyy','dd-MMM-yyyy')
+                # Force the string[] overload of DateTime.TryParseExact in Windows PowerShell.
+                [string[]]$patterns=@('d-MMM-yy','dd-MMM-yy','d-MMM-yyyy','dd-MMM-yyyy')
                 if ([datetime]::TryParseExact($cells[3].Trim(),$patterns,
                     [Globalization.CultureInfo]::InvariantCulture,
                     [Globalization.DateTimeStyles]::None,[ref]$dateValue)) {
@@ -208,7 +235,7 @@ function Get-WorkspaceLifecycleRecords {
             $results = @(
                 for ($i=0; $i -lt $builds.Count; $i++) {
                     $d=[datetime]::MinValue
-                    $formats=@('d-MMM-yy','dd-MMM-yy','d-MMM-yyyy','dd-MMM-yyyy')
+                    [string[]]$formats=@('d-MMM-yy','dd-MMM-yy','d-MMM-yyyy','dd-MMM-yyyy')
                     if ([datetime]::TryParseExact($dates[$i].Value,$formats,
                         [Globalization.CultureInfo]::InvariantCulture,
                         [Globalization.DateTimeStyles]::None,[ref]$d)) {
@@ -219,7 +246,8 @@ function Get-WorkspaceLifecycleRecords {
                     }
                 }
             )
-            if ($results.Count) { return $results }
+            if ($results.Count -eq $builds.Count) { return $results }
+            throw "Citrix lifecycle columns aligned ($($builds.Count) builds and dates), but only $($results.Count) dates could be parsed."
         }
         throw "Citrix lifecycle Build Version/GA Date columns cannot be aligned: $($builds.Count) builds, $($dates.Count) dates."
     }

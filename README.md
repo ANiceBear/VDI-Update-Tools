@@ -1,0 +1,25 @@
+# VDI Update Tools
+
+Updates Citrix Workspace app (native x64), the Microsoft Teams VDI plugin, and the Zoom VDI Universal Plugin on Windows endpoints.
+
+## Quick start
+
+Run in an elevated 64-bit Windows PowerShell 5.1 console. Review the script before running it. Use SYSTEM/RMM in a separate session if you want the optional user sign-out to work.
+
+```powershell
+$ref=(Invoke-RestMethod 'https://api.github.com/repos/ANiceBear/VDI-Update-Tools/commits/main').sha; & ([scriptblock]::Create((Invoke-RestMethod "https://raw.githubusercontent.com/ANiceBear/VDI-Update-Tools/$ref/CitrixWorkspaceAndTeamsVDIUpdate.ps1")))
+```
+
+The one-liner resolves the latest main commit and runs its script. For controlled deployments, replace the dynamic commit lookup with an explicitly reviewed commit SHA. This runs remote code with the caller's privileges; HTTPS and commit pinning are not substitutes for source review.
+
+## Workflow
+
+- Checks official published versions against installed Workspace, Teams VDI and Zoom VDI; preserves reinstall consent for current or unknown versions and refuses a known downgrade.
+- When Workspace maintenance is required or explicitly approved, offers sign-out of a single verified interactive user in another session. Only Y/N are accepted; sign-out defaults to Yes after 30 seconds when cancellable console input is available. Multiple users, an executing-session target, or unavailable input result in skipped sign-out.
+- Attempts explicit Workspace removal using the machine's registered Citrix uninstall commands, the verified current installer when available, and detected Workspace MSI product codes via silent Windows Installer uninstall. No Win32_Product scan is used. Machine-scope removal does not guarantee removal of other users' per-user installations.
+- Removal does not require a verified replacement installer. If preparation failed, retries the download/checksum verification after removal. **Even if uninstall fails, attempts `/silent /CleanInstall /InstallMSTeamsPlugin=Y` when a verified current native x64 installer is available.**
+- Updates the Zoom VDI Universal Plugin and verifies installed versions and Citrix integration.
+
+**Important:** If the installer download or verification fails after removal, Workspace can remain uninstalled. Never run an unverified replacement installer. Test on a non-production endpoint before broad deployment. This version has been reviewed statically but has not been executed on a Windows test endpoint.
+
+Installer cache and Zoom MSI logs are located in `C:\VDIUpdateTools`.

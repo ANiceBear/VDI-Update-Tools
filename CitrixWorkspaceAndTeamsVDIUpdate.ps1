@@ -59,6 +59,7 @@ function Get-WorkspacePublishedVersion {
     $releasePageErrors = @()
     $script:WorkspaceReleaseHtml = $null
     $script:WorkspaceVersionSource = 'Unknown'
+    $script:WorkspaceKnownReleases = @()
     foreach ($uri in @($WorkspaceReleasesUrl,$WorkspaceAlternateReleasesUrl)) {
         try {
             $html = Get-OfficialHtml -Uri $uri
@@ -86,6 +87,7 @@ function Get-WorkspacePublishedVersion {
     try {
         # Future GA dates are not current releases.
         $releases = @(Get-WorkspaceLifecycleRecords | Where-Object { $_.ReleaseDate.Date -le (Get-Date).Date })
+        $script:WorkspaceKnownReleases = $releases
         if ($releases.Count -gt 0) {
             $latest = $releases | Sort-Object -Property Version -Descending | Select-Object -First 1
             $script:WorkspaceVersionSource = 'Citrix lifecycle'
@@ -798,7 +800,7 @@ function Invoke-WorkspaceRemoval {
             Write-Issue -Step '5/8 Registered Workspace uninstall' -Message 'Registered removal failed; trying another method.' -Failure $_
         }
     }
-    if (-not $completed -and $VerifiedInstallerReady -and (Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspaceVerifiedSha -Version $latestWorkspace)) {
+    if (-not $completed -and $VerifiedInstallerReady -and (Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspaceVerifiedSha -Version $workspaceInstallVersion)) {
         $attempted=$true
         try {
             $code=Invoke-CitrixInstaller -FilePath $NativeX64Path -Arguments '/silent /uninstall' -Action 'Workspace installer uninstall'
@@ -1006,6 +1008,7 @@ function Show-ZoomMsiErrors {
 Write-Host '[1/8] Checking current published versions...' -ForegroundColor Cyan
 $latestWorkspace=$null; $latestTeams=$null; $latestZoom=$null
 $zoomPublished=$null; $workspacePublishedSha=$null; $workspaceVerifiedSha=$null
+$workspaceInstallVersion=$null
 $script:WorkspaceVersionSource='Unknown'
 try {
     $latestWorkspace=Get-WorkspacePublishedVersion
@@ -1112,43 +1115,53 @@ function Test-WorkspaceInstallerVerified {
 }
 
 function Initialize-WorkspaceInstaller {
-    param([Parameter(Mandatory)][ref]$VerifiedHash,[switch]$Retry)
+    param([Parameter(Mandatory)][version]$TargetVersion, [string]$PublishedHash,
+          [Parameter(Mandatory)][ref]$VerifiedHash, [switch]$Retry)
     $VerifiedHash.Value=$null
     $candidate=$null
     try {
-        if (-not $latestWorkspace) { throw 'Current Workspace version unavailable.' }
+        if (-not $TargetVersion) { throw 'Current Workspace version unavailable.' }
         $originalVersion=$null
         if ($before.WorkspaceVersion) {
             try { $originalVersion=Convert-PublishedVersion -Text $before.WorkspaceVersion } catch {}
         }
-        if ($originalVersion -and $latestWorkspace -lt $originalVersion) {
-            throw "Refusing a downgrade from $originalVersion to $latestWorkspace."
+        if ($originalVersion -and $TargetVersion -lt $originalVersion) {
+            throw "Refusing a downgrade from $originalVersion to $TargetVersion."
         }
-        if ($workspacePublishedSha -and (Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspacePublishedSha -Version $latestWorkspace)) {
-            $VerifiedHash.Value=$workspacePublishedSha
-            Write-Host "      Cached native x64 Workspace $latestWorkspace matches expected SHA-256 and Citrix signature." -ForegroundColor Green
+        if ($PublishedHash -and (Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $PublishedHash -Version $TargetVersion)) {
+            $VerifiedHash.Value=$PublishedHash
+            Write-Host "      Cached native x64 Workspace $TargetVersion matches expected SHA-256 and Citrix signature." -ForegroundColor Green
             return $true
         }
-        $officialUrl="https://downloadplugins.citrix.com/ReceiverUpdates/Prod/Receiver/Win/CitrixWorkspaceApp_x64_$latestWorkspace.exe"
+        # An administrator may stage the exact versioned, online x64 installer
+        # in the neutral cache. Never trust a local file solely by its filename.
+        $versionedCache=Join-Path (Split-Path -Parent $NativeX64Path) ('CitrixWorkspaceApp_x64_' + $TargetVersion + '.exe')
+        if ($PublishedHash -and (Test-WorkspaceInstallerVerified -FilePath $versionedCache -ExpectedHash $PublishedHash -Version $TargetVersion)) {
+            Copy-Item -LiteralPath $versionedCache -Destination $NativeX64Path -Force -ErrorAction Stop
+            $VerifiedHash.Value=$PublishedHash
+            Write-Host "      Verified staged native x64 installer: $TargetVersion." -ForegroundColor Green
+            return $true
+        }
+        $officialUrl="https://downloadplugins.citrix.com/ReceiverUpdates/Prod/Receiver/Win/CitrixWorkspaceApp_x64_$TargetVersion.exe"
         # An override is accepted only if an independent release hash is known.
-        $citrixUrl=if ($workspacePublishedSha -and $WorkspaceX64DownloadUrlOverride) {
+        $citrixUrl=if ($PublishedHash -and $TargetVersion -eq $latestWorkspace -and $WorkspaceX64DownloadUrlOverride) {
             $WorkspaceX64DownloadUrlOverride
         } else { $officialUrl }
-        $candidate=Join-Path (Split-Path -Parent $NativeX64Path) ('CitrixWorkspaceApp_x64_' + $latestWorkspace + '_' + [guid]::NewGuid().ToString('N') + '.exe')
-        Write-Host "      Downloading native x64 Workspace $latestWorkspace..." -ForegroundColor Cyan
+        $candidate=Join-Path (Split-Path -Parent $NativeX64Path) ('CitrixWorkspaceApp_x64_' + $TargetVersion + '_' + [guid]::NewGuid().ToString('N') + '.exe')
+        Write-Host "      Downloading native x64 Workspace $TargetVersion..." -ForegroundColor Cyan
         Download-Quietly -Uri $citrixUrl -Destination $candidate
         $version=Get-CitrixInstallerFileVersion -FilePath $candidate
-        if (-not $version -or $version -ne $latestWorkspace) {
-            throw "Download metadata ($version) differs from published $latestWorkspace."
+        if (-not $version -or $version -ne $TargetVersion) {
+            throw "Download metadata ($version) differs from published $TargetVersion."
         }
         if (-not (Test-InstallerSignature -FilePath $candidate -Publisher '(?i)(?:Citrix Systems|Cloud Software Group)')) {
             throw 'Downloaded Workspace EXE lacks a valid Citrix publisher signature.'
         }
         $actualHash=(Get-FileHash -LiteralPath $candidate -Algorithm SHA256 -ErrorAction Stop).Hash
-        if ($workspacePublishedSha -and $actualHash -ne $workspacePublishedSha) {
+        if ($PublishedHash -and $actualHash -ne $PublishedHash) {
             throw 'Downloaded Workspace EXE does not match the published native x64 SHA-256.'
         }
-        if (-not $workspacePublishedSha) {
+        if (-not $PublishedHash) {
             Write-Issue -Step 'Workspace x64 verification' -Message 'No independently published SHA-256. Fresh exact-version x64 download from the official Citrix CDN has a valid publisher signature and matching version; local SHA-256 will reverify these bytes before execution.'
         }
         Move-Item -LiteralPath $candidate -Destination $NativeX64Path -Force -ErrorAction Stop
@@ -1158,24 +1171,90 @@ function Initialize-WorkspaceInstaller {
         return $true
     } catch {
         $step=if ($Retry) { '6/8 Citrix x64 retry' } else { '4/8 Citrix x64 preparation' }
-        Write-Issue -Step $step -Message 'Current native x64 installer unavailable or unverified. A trusted current installer is required for /CleanInstall.' -Failure $_
+        Write-Issue -Step $step -Message  "Native x64 installer $TargetVersion unavailable or unverified; trying other eligible recovery options." -Failure $_
         return $false
     } finally {
         if ($candidate -and (Test-Path -LiteralPath $candidate)) { Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue }
     }
 }
 
-if ($workspaceWantsInstall -and $canInstall) {
-    $workspaceReady=Initialize-WorkspaceInstaller -VerifiedHash ([ref]$workspaceVerifiedSha)
-    # A generic lifecycle listing alone does not establish an x64 package.
-    # Preserve explicit fallback removal, but require consent to act on an
-    # unconfirmed upgrade target instead of automatically removing it.
-    if (-not $workspaceReady -and -not $workspacePublishedSha -and $script:WorkspaceVersionSource -eq 'Citrix lifecycle' -and $workspacePresent -and $before.WorkspaceStatus -eq 'OUTDATED') {
-        Write-Host '      WARNING: The lifecycle build is not independently confirmed as a downloadable native x64 installer.' -ForegroundColor Red
-        $workspaceWantsInstall=Read-TimedYN -Question 'Attempt Workspace removal anyway, even though the replacement may be unavailable? (y/N)' -DefaultYes $false -Seconds 30
+function Initialize-WorkspaceWithFallback {
+    param([Parameter(Mandatory)][ref]$SelectedVersion,
+          [Parameter(Mandatory)][ref]$SelectedHash, [switch]$Retry)
+    $SelectedVersion.Value=$null
+    $SelectedHash.Value=$null
+    if (-not $latestWorkspace) {
+        Write-Issue -Step 'Workspace installer selection' -Message 'Published current-release version unknown; cannot select an automatic upgrade target.'
+        return $false
     }
-    if ($workspaceWantsInstall -and -not $workspaceReady -and $workspacePresent) {
-        Write-Host '      WARNING: Workspace removal will proceed even if the replacement cannot be downloaded. The client may remain uninstalled.' -ForegroundColor Red
+    $hash=$null
+    if (Initialize-WorkspaceInstaller -TargetVersion $latestWorkspace -PublishedHash $workspacePublishedSha -VerifiedHash ([ref]$hash) -Retry:$Retry) {
+        $SelectedVersion.Value=$latestWorkspace
+        $SelectedHash.Value=$hash
+        return $true
+    }
+    # Never silently downgrade. Try the highest previous generally available
+    # current release at or above the originally installed version. The
+    # published latest version stays separate from the actual install target.
+    $floor=$null
+    if ($before.WorkspaceVersion) {
+        try { $floor=Convert-PublishedVersion -Text $before.WorkspaceVersion } catch {}
+    }
+    if ($workspacePresent -and -not $floor) {
+        Write-Issue -Step 'Workspace recovery' -Message 'Installed version cannot be compared; automatic fallback to an older advertised release is not safe.'
+        return $false
+    }
+    $records=@($script:WorkspaceKnownReleases)
+    if (-not $records.Count) {
+        try {
+            $records=@(Get-WorkspaceLifecycleRecords | Where-Object { $_.ReleaseDate.Date -le (Get-Date).Date })
+            $script:WorkspaceKnownReleases=$records
+        } catch {
+            Write-Issue -Step 'Workspace recovery' -Message 'Could not refresh prior generally available current releases.' -Failure $_
+        }
+    }
+    $eligible=@($records | ForEach-Object { $_.Version } | Where-Object {
+        $_ -lt $latestWorkspace -and (-not $floor -or $_ -ge $floor)
+    })
+    # The original installed version is also a repair candidate if it was
+    # omitted from the public lifecycle table; it must still pass verification.
+    if ($floor -and $floor -lt $latestWorkspace) { $eligible+= $floor }
+    $eligible=@($eligible | Sort-Object -Descending -Unique | Select-Object -First 3)
+    # Always keep the original version as a last repair candidate.
+    if ($floor -and $floor -lt $latestWorkspace -and $floor -notin $eligible) { $eligible+= $floor }
+    foreach ($target in $eligible) {
+        $recoveryHash=$null
+        try { $recoveryHash=Get-WorkspaceWingetX64Hash -Version $target }
+        catch {
+            Write-Issue -Step 'Workspace recovery checksum' -Message "No exact-version WinGet x64 hash for $target; attempting fresh signed Citrix CDN download." -Failure $_
+        }
+        Write-Host "      Latest installer unavailable; trying recovery release $target (no downgrade)." -ForegroundColor Yellow
+        $hash=$null
+        if (Initialize-WorkspaceInstaller -TargetVersion $target -PublishedHash $recoveryHash -VerifiedHash ([ref]$hash) -Retry:$Retry) {
+            $SelectedVersion.Value=$target
+            $SelectedHash.Value=$hash
+            Write-Issue -Step 'Workspace recovery' -Message "Latest advertised release $latestWorkspace unavailable; verified fallback $target selected. This is not a successful upgrade to latest."
+            return $true
+        }
+    }
+    return $false
+}
+
+
+if ($workspaceWantsInstall -and $canInstall) {
+    $workspaceReady=Initialize-WorkspaceWithFallback -SelectedVersion ([ref]$workspaceInstallVersion) -SelectedHash ([ref]$workspaceVerifiedSha)
+    if ($workspaceReady -and $workspacePresent -and $before.WorkspaceStatus -eq 'OUTDATED' -and (Get-VersionStatus -Installed $before.WorkspaceVersion -Published $workspaceInstallVersion) -eq 'CURRENT') {
+        Write-Host "      Latest release could not be downloaded. A verified same-version repair installer is available: $workspaceInstallVersion." -ForegroundColor Yellow
+        $workspaceWantsInstall=Confirm-Reinstall -Product 'Citrix Workspace recovery' -Version $before.WorkspaceVersion
+    }
+    if (-not $workspaceReady -and $workspacePresent) {
+        Write-Host '      WARNING: No verified latest OR recovery installer is available. Removing Workspace could leave it unusable.' -ForegroundColor Red
+        # Explicit removal is still allowed even without an installer, but do
+        # not automatically repeat destructive removal after a known CDN failure.
+        $workspaceWantsInstall=Read-TimedYN -Question 'Attempt Workspace removal even though no verified replacement is available? (y/N)' -DefaultYes $false -Seconds 30
+        if (-not $workspaceWantsInstall) {
+            Write-Issue -Step '4/8 Workspace decision' -Message 'No verified replacement; removal declined. Workspace upgrade was not completed.'
+        }
     }
 } else {
     Write-Host '      Workspace download skipped: consent declined, downgrade prevented, or preflight failed.' -ForegroundColor Green
@@ -1256,7 +1335,7 @@ if ($workspaceWantsInstall -and $canInstall) {
     # and reverify a previously prepared installer immediately before execution.
     $stillVerified=$false
     if ($workspaceReady) {
-        try { $stillVerified=Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspaceVerifiedSha -Version $latestWorkspace }
+        try { $stillVerified=Test-WorkspaceInstallerVerified -FilePath $NativeX64Path -ExpectedHash $workspaceVerifiedSha -Version $workspaceInstallVersion }
         catch { Write-Issue -Step '6/8 Citrix x64' -Message 'Could not reverify the prepared installer; retrying.' -Failure $_ }
     }
     if (-not $stillVerified) {
@@ -1267,13 +1346,13 @@ if ($workspaceWantsInstall -and $canInstall) {
         } catch {
             Write-Issue -Step '6/8 Citrix publications retry' -Message 'Could not refresh the current version/checksum.' -Failure $_
         }
-        $workspaceReady=Initialize-WorkspaceInstaller -VerifiedHash ([ref]$workspaceVerifiedSha) -Retry
+        $workspaceReady=Initialize-WorkspaceWithFallback -SelectedVersion ([ref]$workspaceInstallVersion) -SelectedHash ([ref]$workspaceVerifiedSha) -Retry
     }
     if ($workspaceReady) {
         try {
             $installCode=Invoke-CitrixInstaller -FilePath $NativeX64Path -Arguments '/silent /CleanInstall /InstallMSTeamsPlugin=Y' -Action 'Install'
-            Write-Host '      Workspace installation requested Teams VDI plugin.' -ForegroundColor Green
-            try { Remove-StaleInstallers -WorkspaceVersion $latestWorkspace -ZoomVersion $null }
+            Write-Host "      Workspace installation requested Teams VDI plugin. Selected install release: $workspaceInstallVersion." -ForegroundColor Green
+            try { Remove-StaleInstallers -WorkspaceVersion $workspaceInstallVersion -ZoomVersion $null }
             catch { Write-Issue -Step '6/8 Cache cleanup' -Message 'Workspace installed; older installer cleanup failed.' -Failure $_ }
         } catch {
             Write-Issue -Step '6/8 Workspace install' -Severity 'ERROR' -Message 'Clean installation failed; continuing to verification.' -Failure $_
@@ -1338,7 +1417,7 @@ if ($after) {
     if (-not $after.WorkspaceVersion) {
         Write-Issue -Step '8/8 Workspace' -Severity 'ERROR' -Message 'Workspace not registered after deployment.'
     } elseif ($after.WorkspaceStatus -eq 'OUTDATED') {
-        Write-Issue -Step '8/8 Workspace' -Message "Installed $($after.WorkspaceVersion) is below published x64 $latestWorkspace; evergreen download may provide an older build."
+        Write-Issue -Step '8/8 Workspace' -Message "Installed $($after.WorkspaceVersion) is below the advertised latest release $latestWorkspace; retry the upgrade when verified native x64 media is downloadable."
     }
     if (-not $after.TeamsVDIVersion) {
         Write-Issue -Step '8/8 Teams VDI' -Severity 'ERROR' -Message 'Teams VDI plugin not registered.'
